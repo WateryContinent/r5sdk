@@ -430,7 +430,6 @@ void RUI_ExpandNativeStyleCapacity()
 	{
 		Warning(eDLL_T::ENGINE, "RUI: unable to restore style table page protection (error %lu)\n", GetLastError());
 	}
-	Msg(eDLL_T::ENGINE, "RUI: native style capacity slot 0 expanded 1024 -> %u before allocation (+240 KiB triple-buffered)\n", expandedCapacity);
 }
 } // namespace
 #endif // !DEDICATED

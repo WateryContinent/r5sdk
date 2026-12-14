@@ -26,6 +26,11 @@ struct PluginOperation_s
 		OnRegisterClientScriptFunctions = 6,
 		OnRegisterUIScriptFunctions     = 7,
 		CServer_RunFrame                = 8,
+		OnRegisterWeaponClass           = 9,
+		OnLevelShutdown                 = 10,
+		OnClientFrameStage              = 11,
+		OnParticleSystemInit            = 12,
+		OnRuiDraw                       = 13,
 	};
 
 	PluginCommand_e commandId;

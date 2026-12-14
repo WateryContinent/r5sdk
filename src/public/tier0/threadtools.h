@@ -82,15 +82,18 @@ FORCEINLINE int64 ThreadInterlockedExchangeAdd64( int64 volatile* p, int64 value
     return _InterlockedExchangeAdd64( (volatile int64*)p, value );
 }
 
+// Legacy wrappers take the comparison value before the new value and return
+// the previous value. Keep this order for existing callers.
 FORCEINLINE int32 ThreadInterlockedCompareExchange(LONG volatile* pDest, int32 value, int32 comperand)
 {
 	return _InterlockedCompareExchange(pDest, comperand, value);
 }
 
+// Assign the new value if the comparison matches, returning success.
 FORCEINLINE bool ThreadInterlockedAssignIf(LONG volatile* p, int32 value, int32 comperand)
 {
 	Assert((size_t)p % 4 == 0);
-	return _InterlockedCompareExchange(p, comperand, value);
+	return _InterlockedCompareExchange(p, value, comperand) == comperand;
 }
 
 FORCEINLINE int64 ThreadInterlockedCompareExchange64(int64 volatile* pDest, int64 value, int64 comperand)
@@ -100,7 +103,8 @@ FORCEINLINE int64 ThreadInterlockedCompareExchange64(int64 volatile* pDest, int6
 
 FORCEINLINE bool ThreadInterlockedAssignIf64(int64 volatile* pDest, int64 value, int64 comperand)
 {
-	return _InterlockedCompareExchange64(pDest, comperand, value);
+	Assert((size_t)pDest % 8 == 0);
+	return _InterlockedCompareExchange64(pDest, value, comperand) == comperand;
 }
 
 //-----------------------------------------------------------------------------
@@ -841,8 +845,10 @@ void CThreadSpinRWLock::UnlockRead()
 #endif
 	{
 		ThreadMemoryBarrier();
-		ThreadInterlockedDecrement((int32*)&m_lockInfo.m_i32);
 		Assert(m_writerId == 0 && !m_lockInfo.m_fWriting);
+		// After the last reader releases, a writer may immediately acquire.
+		// Check ownership while this reader still holds the lock.
+		ThreadInterlockedDecrement((int32*)&m_lockInfo.m_i32);
 	}
 #ifdef REENTRANT_THREAD_SPIN_RW_LOCK
 	else if (m_writerId == ThreadGetCurrentId())

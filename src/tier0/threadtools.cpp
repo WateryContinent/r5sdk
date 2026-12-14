@@ -107,7 +107,7 @@ int CThreadFastMutex::Unlock()
 			{
 				const HANDLE SemaphoreA = CreateSemaphoreA(NULL, INIT_SEM_COUNT, MAX_SEM_COUNT, NULL);
 
-				if (ThreadInterlockedAssignIf64((volatile LONG64*)&m_hSemaphore, NULL, (LONG64)SemaphoreA))
+				if (!ThreadInterlockedAssignIf64((volatile LONG64*)&m_hSemaphore, (LONG64)SemaphoreA, 0))
 					CloseHandle(SemaphoreA);
 			}
 

@@ -11,6 +11,13 @@
 #include "vpc/interfaces.h"
 #include "common/engine_launcher_api.h"
 #include "pluginsystem/pluginsystem.h"
+#include "pluginsystem/iplugingameservices.h"
+#include "rtech/pak/pakstate.h"
+#include "rtech/pak/paktools.h"
+#ifndef DEDICATED
+#include "engine/client/cl_splitscreen.h"
+#include "rtech/rui/rui.h"
+#endif
 #include "pluginsystem/modsystem.h"
 #include "ebisusdk/EbisuSDK.h"
 #include "engine/cmodel_bsp.h"
@@ -79,12 +86,36 @@ int CModAppSystemGroup::StaticMain(CModAppSystemGroup* pModAppSystemGroup)
 //-----------------------------------------------------------------------------
 // Purpose: Initialize plugin system
 //-----------------------------------------------------------------------------
+static const PluginGameServices* GetPluginGameServices()
+{
+    static const PluginGameServices services = {
+        ThreadInMainThread,
+        [](SQVM* vm, void** entity) { return v_sq_getentity && v_sq_getentity(vm, entity); },
+        [] { return g_pakGlobals; },
+        [](const char* name) -> uint64_t { return Pak_StringToGuid(name); },
+#ifndef DEDICATED
+        [] { return g_clientEntityList; },
+        [] { return g_pEngineTraceClient; },
+        [](int slot) { return g_pSplitScreenMgr && g_pSplitScreenMgr->IsValidSplitScreenSlot(slot); },
+        [] { return s_ruiApi; },
+        [] { return s_ruiTracker; },
+        v_Rui_Destroy, v_Rui_LoadAssetForVGuiPanel,
+#endif
+    };
+    return &services;
+}
+
 static void PluginSystem_Init(CModAppSystemGroup* const pModAppSystemGroup)
 {
 	PluginSystem()->Init();
 
 	CALL_PLUGIN_CALLBACKS(PluginSystem()->GetCreateCallbacks(), pModAppSystemGroup);
-	ModSystem()->Init();
+    // Preserve global plugins' original Create-before-mod-init contract.
+    PluginSystem()->CaptureCreateCallbacks();
+	ModSystem()->Init(true);
+    PluginSystem()->RunNewCreateCallbacks(pModAppSystemGroup);
+    PluginSystem()->FinishStartup();
+    ModSystem()->RefreshCompatibility();
 }
 
 //-----------------------------------------------------------------------------
@@ -92,9 +123,12 @@ static void PluginSystem_Init(CModAppSystemGroup* const pModAppSystemGroup)
 //-----------------------------------------------------------------------------
 static void PluginSystem_Shutdown(CModAppSystemGroup* const pModAppSystemGroup)
 {
+    // Mod callbacks and OnUnload still see their mod and pinned descriptors.
+    PluginSystem()->RunDestroyCallbacks(pModAppSystemGroup, true);
+    PluginSystem()->ShutdownModInstances();
 	ModSystem()->Shutdown();
-	CALL_PLUGIN_CALLBACKS(PluginSystem()->GetDestroyCallbacks(), pModAppSystemGroup);
-
+    // Preserve globals' original Destroy-after-mod-shutdown contract.
+    PluginSystem()->RunDestroyCallbacks(pModAppSystemGroup, false);
 	PluginSystem()->Shutdown();
 }
 
@@ -103,6 +137,13 @@ static void PluginSystem_Shutdown(CModAppSystemGroup* const pModAppSystemGroup)
 //-----------------------------------------------------------------------------
 bool CModAppSystemGroup::StaticCreate(CModAppSystemGroup* pModAppSystemGroup)
 {
+    // RUN_RESTART must not reach factories or a stale Create snapshot after
+    // mod native callbacks/VM closures have been loaded in this process.
+    if (!PluginSystem()->CanStart())
+    {
+        Warning(eDLL_T::ENGINE, "Native plugins require a new process; same-process restart rejected before Create.\n");
+        return false;
+    }
 #ifdef DEDICATED
 	pModAppSystemGroup->SetServerOnly();
 	*m_bIsDedicated = true;
@@ -114,6 +155,7 @@ bool CModAppSystemGroup::StaticCreate(CModAppSystemGroup* pModAppSystemGroup)
 	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)KeyValuesSystem, CKeyValuesSystem, KEYVALUESSYSTEM_INTERFACE_VERSION);
 	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)SquirrelVMBridge, CSquirrelVMBridge, SQUIRRELVM_BRIDGE_INTERFACE_VERSION);
 	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)PluginSystem, CPluginSystem, INTERFACEVERSION_PLUGINSYSTEM);
+	EXPOSE_INTERFACE_FN((InstantiateInterfaceFn)GetPluginGameServices, PluginGameServices, PLUGIN_GAME_SERVICES_VERSION);
 
 	PluginSystem_Init(pModAppSystemGroup);
 

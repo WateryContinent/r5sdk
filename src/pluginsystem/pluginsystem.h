@@ -1,5 +1,7 @@
 #pragma once
 #include "ipluginsystem.h"
+#include "plugin_lifecycle.h"
+#include "modplugin_file.h"
 
 #define PLUGIN_INSTALL_DIR "bin\\x64_retail\\plugins"
 
@@ -9,105 +11,112 @@ class CClient;
 class CPlayer;
 class CSquirrelVM;
 struct user_creds_s;
+struct ScriptClassDescriptor_t;
+struct RuiInstance_s;
 
 template<typename T>
 class CPluginCallbackList
 {
 public:
-	CPluginCallbackList() {}
-	CPluginCallbackList(const CUtlVector<T>& cbs)
-	{
-		for (auto it : cbs)
-			m_vCallbacks.AddToTail(it);
-	}
-
-	CUtlVector<T>& GetCallbacks() { return m_vCallbacks; }
-
-	operator bool()
-	{
-		return !this->m_vCallbacks.IsEmpty();
-	}
-
-	CUtlVector<T>& operator!()
-	{
-		return this->m_vCallbacks;
-	}
-
-	CPluginCallbackList<T>& operator+=(const T& rhs)
-	{
-		if (rhs)
-			this->m_vCallbacks.AddToTail(rhs);
-
-		return *this;
-	}
-
-	CPluginCallbackList<T>& operator+=(const CUtlVector<T>& rhs)
-	{
-		for (auto it : rhs)
-		{
-			if (it)
-				this->m_vCallbacks.AddToTail(it);
-		}
-
-		return *this;
-	}
-
-	CPluginCallbackList<T>& operator-=(const T& rhs)
-	{
-		if (rhs)
-		{
-			const int fnd = m_vCallbacks.Find(rhs);
-
-			if (fnd != m_vCallbacks.InvalidIndex())
-				m_vCallbacks.Remove(fnd);
-		}
-
-		return *this;
-	}
-
-	CPluginCallbackList<T>& operator-=(const CUtlVector<T>& rhs)
-	{
-		for (auto itc : rhs)
-		{
-			if (itc) {
-				const int fnd = m_vCallbacks.Find(itc);
-
-				if (fnd != m_vCallbacks.InvalidIndex())
-					m_vCallbacks.Remove(fnd);
-			}
-		}
-
-		return *this;
-	}
+    // High-frequency dispatch holds an immutable list while callbacks run.
+    // Registration liveness is still checked on every invocation.
+    std::shared_ptr<const std::vector<T>> Snapshot() const
+    {
+        return std::atomic_load(&published);
+    }
+    std::vector<T> operator!() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(R5RPluginLifecycle::CallbackMutex());
+        return callbacks;
+    }
+    void Add(T callback)
+    {
+        std::lock_guard<std::recursive_mutex> lock(R5RPluginLifecycle::CallbackMutex());
+        callbacks.push_back(std::move(callback));
+        Publish();
+    }
+    template<class Function> void Remove(Function function, R5RPluginLifecycle::OwnerId owner)
+    {
+        std::vector<T> released;
+        {
+            std::lock_guard<std::recursive_mutex> lock(R5RPluginLifecycle::CallbackMutex());
+            for (auto it = callbacks.begin(); it != callbacks.end(); ++it)
+                if (it->Pointer() == function && it->Owner()->id == owner)
+                {
+                    it->Registration()->removed = true;
+                    released.push_back(std::move(*it));
+                    callbacks.erase(it);
+                    Publish();
+                    break;
+                }
+        }
+    }
+    void RemoveOwner(R5RPluginLifecycle::OwnerId owner)
+    {
+        std::vector<T> released;
+        {
+            std::lock_guard<std::recursive_mutex> lock(R5RPluginLifecycle::CallbackMutex());
+            for (auto it = callbacks.begin(); it != callbacks.end();)
+                if (it->Owner()->id == owner)
+                {
+                    it->Registration()->removed = true;
+                    released.push_back(std::move(*it));
+                    it = callbacks.erase(it);
+                }
+                else ++it;
+            if (!released.empty()) Publish();
+        }
+    }
+    void Clear()
+    {
+        std::vector<T> released;
+        {
+            std::lock_guard<std::recursive_mutex> lock(R5RPluginLifecycle::CallbackMutex());
+            for (auto& callback : callbacks) callback.Registration()->removed = true;
+            released.swap(callbacks);
+            Publish();
+        }
+    }
 
 private:
-	CUtlVector<T> m_vCallbacks;
+    void Publish()
+    {
+        std::atomic_store(&published, callbacks.empty() ? std::shared_ptr<const std::vector<T>>{} :
+            std::make_shared<const std::vector<T>>(callbacks));
+    }
+    std::shared_ptr<const std::vector<T>> published;
+    std::vector<T> callbacks;
 };
 
 template<typename T>
 class CPluginCallback
 {
-	friend class CPluginSystem;
 public:
-	CPluginCallback(T f) : function(f) {};
-
-	inline const T& Function() { return function; };
-	inline const wchar_t* ModuleName() { return moduleName; };
-
-	operator bool() const
-	{
-		return function;
-	}
-
-protected:
-	inline void SetModuleName(wchar_t* name)
-	{
-		wcscpy_s(moduleName, name);
-	};
-
+    CPluginCallback(T function, std::shared_ptr<R5RPluginLifecycle::Registration> registration) :
+        function(function), registration(std::move(registration))
+    {
+        wchar_t path[MAX_OSPATH]{};
+        GetModuleFileNameW(this->registration->code->module, path, MAX_OSPATH);
+        moduleName = path;
+    }
+    struct BoundFunction
+    {
+        T function;
+        std::shared_ptr<R5RPluginLifecycle::Registration> registration;
+        template<class... Args> auto operator()(Args&&... args) const -> decltype(function(std::forward<Args>(args)...))
+        { return R5RPluginLifecycle::Invoke(registration, function, std::forward<Args>(args)...); }
+    };
+    BoundFunction Function() const { return {function, registration}; }
+    T Pointer() const { return function; }
+    const wchar_t* ModuleName() const { return moduleName.c_str(); }
+    uint64_t Id() const { return registration->id; }
+    R5RPluginLifecycle::OwnerPtr Owner() const { return registration->owner; }
+    std::shared_ptr<R5RPluginLifecycle::Registration> Registration() const { return registration; }
+    explicit operator bool() const { return function && registration && registration->Live(); }
 private:
-	T function;
-	wchar_t moduleName[MAX_OSPATH];
+    T function;
+    std::shared_ptr<R5RPluginLifecycle::Registration> registration;
+    std::wstring moduleName;
 };
 
 class CPluginSystem : public IPluginSystem
@@ -116,7 +125,8 @@ public:
 	struct PluginInstance_t
 	{
 		PluginInstance_t(const char* pName, const char* pPath, const char* pDescription = "")
-			: name(pName)
+			: moduleHandle()
+            , name(pName)
 			, path(pPath)
 			, description(pDescription)
 			, isLoaded(false)
@@ -131,14 +141,27 @@ public:
 		CUtlString name;
 		CUtlString path;
 		CUtlString description;
+        R5RPluginLifecycle::OwnerPtr owner;
+        std::shared_ptr<R5RModPlugin::File> filePin;
+        std::shared_ptr<R5RModPlugin::PhysicalIdentity> physical;
+        CUtlString modId;
 		bool isLoaded; // [ PIXIE ]: I don't like this and it's bad.
 		// I will make a module manager later which will grab all modules from the process and adds each module / removes module that passes through DLLMain.
 	};
 
 	void Init();
 	void Shutdown();
+    bool CanStart() const { return lifecycle.CanStart(); }
+    std::shared_ptr<R5RPluginLifecycle::Registration> RegisterOwnedCallback(const void* fn)
+    { return lifecycle.Register(fn, CallbackOwner(fn)); }
+    void CaptureCreateCallbacks();
+    void ShutdownModInstances();
+    void RunDestroyCallbacks(CModAppSystemGroup* group, bool modOwned);
+    void LoadModPlugins();
+    void RunNewCreateCallbacks(CModAppSystemGroup* group);
+    bool HasModPlugins() const { return m_HasModPlugins || m_ModStartup; }
 
-	bool LoadInstance(PluginInstance_t& pluginInst);
+	bool LoadInstance(PluginInstance_t& pluginInst, const wchar_t* verifiedPath = nullptr);
 	bool UnloadInstance(PluginInstance_t& pluginInst);
 	bool ReloadInstance(PluginInstance_t& pluginInst);
 
@@ -166,10 +189,31 @@ public:
 	CREATE_PLUGIN_CALLBACK(OnRegisterUIScriptFunctionsFn, void(*)(CSquirrelVM*), GetRegisterUIScriptFuncsCallbacks, registerUIScriptFuncsCallbacks);
 	CREATE_PLUGIN_CALLBACK(OnServerFrameFn, void(*)(CServer*), GetServerFrameCallbacks, serverFrameCallbacks);
 
+	CREATE_PLUGIN_CALLBACK(OnRegisterWeaponClassFn, void(*)(ScriptClassDescriptor_t*, bool), GetRegisterWeaponClassCallbacks, registerWeaponClassCallbacks);
+	CREATE_PLUGIN_CALLBACK(OnLevelShutdownFn, void(*)(bool), GetLevelShutdownCallbacks, levelShutdownCallbacks);
+	CREATE_PLUGIN_CALLBACK(OnClientFrameStageFn, void(*)(int), GetClientFrameStageCallbacks, clientFrameStageCallbacks);
+	CREATE_PLUGIN_CALLBACK(OnParticleSystemInitFn, void(*)(), GetParticleSystemInitCallbacks, particleSystemInitCallbacks);
+	CREATE_PLUGIN_CALLBACK(OnRuiDrawFn, void(*)(RuiInstance_s*), GetRuiDrawCallbacks, ruiDrawCallbacks);
+
 #undef CREATE_PLUGIN_CALLBACK
 
 private:
 	CUtlVector<PluginInstance_t> m_Instances;
+    R5RPluginLifecycle::Registry lifecycle;
+    R5RPluginLifecycle::LegacyOwners globalOwners;
+    R5RPluginLifecycle::OwnerPtr CallbackOwner(const void* function);
+    void RemoveOwnerCallbacks(R5RPluginLifecycle::OwnerId owner);
+    void ClearCallbacks();
+public:
+    void WeaponClassReady(ScriptClassDescriptor_t* descriptor, bool server);
+    void FinishStartup();
+private:
+    std::vector<uint64_t> m_CreatedCallbacks;
+    // Native class construction can precede the mod loader on cold startup.
+    ScriptClassDescriptor_t* m_WeaponClasses[2]{};
+    bool m_PluginsCreated = false;
+    bool m_HasModPlugins = false;
+    bool m_ModStartup = false;
 };
 extern CPluginSystem g_PluginSystem;
 

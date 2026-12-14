@@ -17,11 +17,8 @@
 #include "globalvars_base.h"
 #include "cdll_engine_int.h"
 #ifndef DEDICATED
-#include "game/client/c_baseentity.h"
 #include "materialsystem/cmaterialsystem.h"
-#include "rtech/rui/rui.h"
-#include "particles/particles.h"
-#include "game/shared/r1/weapon_spread.h"
+#include "pluginsystem/pluginsystem.h"
 #endif // !DEDICATED
 /*****************************************************************************/
 
@@ -45,14 +42,11 @@ int CHLClient::PostInit(CHLClient* thisptr)
 	return CHLClient__PostInit(thisptr);
 }
 
+//-----------------------------------------------------------------------------
 static void* CHLClient_LevelShutdown(CHLClient* thisptr)
 {
-    WeaponSpread_ClearBindings(WeaponSpreadRole::Client);
-    ClientParticle_ClearViewModelTraces();
-	Rui_ClearLocalizationAliases();
-	Rui_ClearLayerHides();
-	C_BaseEntity::ClearScriptLocalRenderHides();
-	return CHLClient__LevelShutdown(thisptr);
+    CALL_PLUGIN_CALLBACKS(PluginSystem()->GetLevelShutdownCallbacks(), false);
+    return CHLClient__LevelShutdown(thisptr);
 }
 
 //-----------------------------------------------------------------------------
@@ -84,30 +78,11 @@ void FrameStageNotify_Pre(const ClientFrameStage_t frameStage)
 //-----------------------------------------------------------------------------
 // Purpose: post frame stage notify hook
 //-----------------------------------------------------------------------------
-static bool IsVerifiedNativeRenderStart(const ClientFrameStage_t frameStage)
-{
-	// S3 emits6 before VClient RenderView(+108) and7 after it. The legacy
-	// SDK enum labels render start/end5/6; leave unrelated hooks unchanged.
-	if (static_cast<int>(frameStage) != 6)
-		return false;
-	static const bool verified = []
-	{
-		const uintptr_t base = g_GameDll.GetModuleBase();
-		const byte start[] = { 0xBA, 6, 0, 0, 0, 0xFF, 0x90, 0xD0, 1, 0, 0 };
-		const byte render[] = { 0xFF, 0x90, 8, 1, 0, 0 };
-		const byte end[] = { 0xBA, 7, 0, 0, 0, 0xFF, 0x90, 0xD0, 1, 0, 0 };
-		return base && g_GameDll.GetModuleSize() >= 0x22AE64 &&
-			memcmp(reinterpret_cast<const void*>(base + 0x22ACF9), start, sizeof(start)) == 0 &&
-			memcmp(reinterpret_cast<const void*>(base + 0x22AE23), render, sizeof(render)) == 0 &&
-			memcmp(reinterpret_cast<const void*>(base + 0x22AE59), end, sizeof(end)) == 0;
-	}();
-	return verified;
-}
-
 void FrameStageNotify_Post(const ClientFrameStage_t frameStage)
 {
-	if (IsVerifiedNativeRenderStart(frameStage))
-		ClientParticle_PrepareViewModelTraces();
+    if (const auto callbacks = PluginSystem()->GetClientFrameStageCallbacks().Snapshot())
+        for (const auto& cb : *callbacks)
+            cb.Function()(static_cast<int>(frameStage));
 	switch (frameStage)
 	{
 	case ClientFrameStage_t::FRAME_START:

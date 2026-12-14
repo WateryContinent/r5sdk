@@ -38,6 +38,9 @@ extern CFileSystem_Stdio*  g_pFileSystem_Stdio;
 //-----------------------------------------------------------------------------
 extern CFileSystem_Stdio* FileSystem();
 
+inline bool(*CBaseFileSystem__ReadFile)(IBaseFileSystem*, const char*, const char*, CUtlBuffer&, ssize_t, ptrdiff_t, FSAllocFunc_t);
+extern bool FileSystem_ReadFile(IBaseFileSystem*, const char*, const char*, CUtlBuffer&, ssize_t, ptrdiff_t, FSAllocFunc_t);
+
 ///////////////////////////////////////////////////////////////////////////////
 class VFileSystem_Stdio : public IDetour
 {
@@ -45,17 +48,26 @@ class VFileSystem_Stdio : public IDetour
 	{
 		LogVarAdr("g_pFullFileSystem", g_pFullFileSystem);
 		LogVarAdr("g_pFileSystem_Stdio", g_pFileSystem_Stdio);
+		LogFunAdr("CBaseFileSystem::ReadFile", CBaseFileSystem__ReadFile);
 	}
 	virtual void GetFun(void) const { }
 	virtual void GetVar(void) const
 	{
 		g_pFullFileSystem = Module_FindPattern(g_GameDll, "48 8B 0D ?? ?? ?? ?? 45 33 C0 48 83 C1 08 48 8B 01").ResolveRelativeAddressSelf(0x3, 0x7).RCast<CFileSystem_Stdio**>();
 
-		g_pFileSystem_Stdio = Module_FindPattern(g_GameDll, "48 8D 05 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? E9 ?? ?? ?? ??")
-			.FindPattern("48 89", CMemory::Direction::DOWN, 512, 1).ResolveRelativeAddressSelf(0x3, 0x7).RCast<CFileSystem_Stdio*>();
+		const CMemory constructor = Module_FindPattern(g_GameDll, "48 8D 05 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? E9 ?? ?? ?? ??");
+		g_pFileSystem_Stdio = constructor.Offset(0x7).ResolveRelativeAddress(0x3, 0x7).RCast<CFileSystem_Stdio*>();
+		// Read the secondary vtable from its constructor's LEA, rather than
+		// dereferencing an object that may not have been constructed yet.
+		// IBaseFileSystem slot 14 is ReadFile (the native pdef loader uses 0x70).
+		void** const baseVtable = constructor.Offset(0x15).ResolveRelativeAddress(0x3, 0x7).RCast<void**>();
+		CBaseFileSystem__ReadFile = reinterpret_cast<decltype(CBaseFileSystem__ReadFile)>(baseVtable[14]);
 	}
 	virtual void GetCon(void) const { }
-	virtual void Detour(const bool bAttach) const { }
+	virtual void Detour(const bool bAttach) const
+	{
+		DetourSetup(&CBaseFileSystem__ReadFile, &FileSystem_ReadFile, bAttach);
+	}
 };
 ///////////////////////////////////////////////////////////////////////////////
 

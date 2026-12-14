@@ -31,6 +31,8 @@
 #include "vscript/languages/squirrel_re/include/sqvm.h"
 #include "vscript_gamedll_defs.h"
 #include "vscript_shared.h"
+#include "remote_capacity_sdk.h"
+#include "viewkick_capacity_sdk.h"
 #include "pluginsystem/pluginsystem.h"
 #include "game/shared/pluginsystem/modsystem.h"
 
@@ -49,9 +51,6 @@ static SQRESULT SharedScript_GetSDKVersion(HSQUIRRELVM v)
 static SQRESULT SharedScript_GetAvailableMaps(HSQUIRRELVM v)
 {
     AUTO_LOCK(g_InstalledMapsMutex);
-
-    if (g_InstalledMaps.IsEmpty())
-        SCRIPT_CHECK_AND_RETURN(v, SQ_OK);
 
     sq_newarray(v, 0);
 
@@ -162,6 +161,8 @@ static void Script_RegisterCommonEnums_Client(CSquirrelVM* const s)
 
 void VScriptShared::Detour(const bool bAttach) const
 {
+    RemoteCapacity_Detour(bAttach);
+    ViewkickCapacity_Detour(bAttach);
     DetourSetup(&v_Script_RegisterCommonEnums_Server, &Script_RegisterCommonEnums_Server, bAttach);
     DetourSetup(&v_Script_RegisterCommonEnums_Client, &Script_RegisterCommonEnums_Client, bAttach);
 }

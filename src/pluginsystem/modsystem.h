@@ -5,13 +5,20 @@
 #include "rtech/rson.h"
 #include "filesystem/filesystem.h"
 #include "vscript/ivscript.h"
+#include "customcharacters.h"
+#include "pdefcache.h"
+#include <memory>
+#include <vector>
 
 #define MOD_BASE_DIRECTORY "mods"
 #define MOD_STATUS_LIST_FILE MOD_BASE_DIRECTORY"/mods.vdf"
 #define MOD_SETTINGS_FILE "mod.vdf"
 #define MAX_MODS_TO_LOAD 1024
 
+inline constexpr char MOD_MANIFEST_FINGERPRINT_CVAR_NAME[] = "cl_mod_manifest_fingerprint";
+
 class CModAppSystemGroup;
+namespace R5RModPlugin { class File; }
 
 class CModSystem
 {
@@ -33,6 +40,7 @@ public:
 		bool ParseSettings();
 		void ParseConVars();
 		void ParseLocalizationFiles();
+		bool ParseCustomCharacters();
 
 		inline void SetState(const eModState newState) { state = newState; };
 
@@ -62,6 +70,7 @@ public:
 
 		CUtlVector<CUtlString> localizationFiles;
 		CUtlVector<ConVar*> conVars;
+		std::vector<ModCharacters::Definition> customCharacters;
 
 		CUtlString author;
 		CUtlString name;
@@ -70,12 +79,15 @@ public:
 		CUtlString version;
 
 		CUtlString basePath;
+        std::vector<std::shared_ptr<R5RModPlugin::File>> nativePlugins;
+        bool nativePluginsValid = true;
 	};
 
 	CModSystem();
 	~CModSystem();
 
-	void Init();
+	void Init(bool deferCompatibility = false);
+    void RefreshCompatibility();
 	void Shutdown();
 
 	// load mod enabled/disabled status from file on disk
@@ -84,6 +96,9 @@ public:
 	void WriteModStatusList();
 
 	bool IsEnabled() const;
+	bool CanReload();
+	std::vector<ModCharacters::Definition> GetCustomCharacters();
+	bool GetCachedCharacterPdef(const char* path, std::string& text);
 
 	// Compare the startup snapshot before accepting a real network client.
 	void PublishClientCompatibility() const;
@@ -97,6 +112,10 @@ public:
 	const CUtlString& GetNormalizedModID(const ModInstance_t* const mod) const;
 
 private:
+	void PrepareCharacterPersistence();
+	bool m_CharacterPersistenceReady = false;
+	bool m_CharacterRegistryActive = false;
+	ModCharacters::PdefCache m_CharacterPdefCache;
 	void BuildCompatibility();
 	CUtlString m_CompatibilityDigest;
 	CUtlString m_RequiredMods;

@@ -11,6 +11,9 @@
 #include "tier2/fileutils.h"
 #include "filesystem/filesystem.h"
 #include "pluginsystem.h"
+#include "engine/server/sv_main.h"
+#include "modsystem.h"
+#include "modplugin_file.h"
 
 //-----------------------------------------------------------------------------
 // Console variables
@@ -23,6 +26,7 @@ static ConVar pluginsystem_debug("pluginsystem_debug", "0", FCVAR_RELEASE, "Debu
 //-----------------------------------------------------------------------------
 void CPluginSystem::Init()
 {
+    if (!lifecycle.BeginStartup()) return;
 	if (CommandLine()->CheckParm("-pluginsystem_disable"))
 		return;
 
@@ -75,26 +79,190 @@ void CPluginSystem::Init()
 	}
 }
 
+void CPluginSystem::CaptureCreateCallbacks()
+{
+    m_ModStartup = true;
+    m_CreatedCallbacks.clear();
+    for (const auto& callback : !GetCreateCallbacks()) m_CreatedCallbacks.push_back(callback.Id());
+}
+
+void CPluginSystem::RunNewCreateCallbacks(CModAppSystemGroup* group)
+{
+    m_ModStartup = false;
+    std::vector<CPluginCallback<OnCreateFn>> pending;
+    for (const auto& callback : !GetCreateCallbacks())
+        if (std::find(m_CreatedCallbacks.begin(), m_CreatedCallbacks.end(), callback.Id()) == m_CreatedCallbacks.end())
+        {
+            pending.push_back(callback);
+            m_CreatedCallbacks.push_back(callback.Id());
+        }
+    for (const auto& callback : pending)
+    {
+        if (!callback || callback.Function()(group)) continue;
+        const auto owner = callback.Owner();
+        // A delegated helper's code address is never the mod identity.
+        if (owner->mod.empty()) continue;
+        const auto& mods = ModSystem()->GetModList();
+        FOR_EACH_VEC(mods, m)
+            if (owner->mod == mods[m]->id.String()) mods[m]->nativePluginsValid = false;
+        FOR_EACH_VEC(m_Instances, p)
+            if (m_Instances[p].owner == owner)
+            {
+                if (m_Instances[p].filePin) m_Instances[p].filePin->loaded = false;
+                UnloadInstance(m_Instances[p]);
+                break;
+            }
+        Warning(eDLL_T::ENGINE, "Native mod Create callback failed for '%s' (mod '%s'); required-mod compatibility will fail closed.\n", owner->name.c_str(), owner->mod.c_str());
+    }
+}
+
+void CPluginSystem::LoadModPlugins()
+{
+    using namespace R5RModPlugin;
+    struct Owner { CModSystem::ModInstance_t* mod; File* file; };
+    std::vector<Owner> declared;
+    std::map<std::string, Owner> names;
+    const bool disabled = CommandLine()->CheckParm("-pluginsystem_disable") != nullptr;
+    // Existing global instances reserve their basenames even if OnLoad failed.
+    FOR_EACH_VEC(m_Instances, i)
+        names.emplace(LowerName(m_Instances[i].name.String()), Owner{nullptr, nullptr});
+    std::vector<std::shared_ptr<PhysicalIdentity>> globalIdentities;
+    bool globalIdentitiesValid = true;
+    FOR_EACH_VEC(m_Instances, i)
+        if (m_Instances[i].owner && m_Instances[i].owner->main)
+        {
+            if (m_Instances[i].physical) globalIdentities.push_back(m_Instances[i].physical);
+            else
+            {
+                globalIdentitiesValid = false;
+                Warning(eDLL_T::ENGINE, "Cannot pin physical identity of mapped global plugin '%s'; native mod loading will fail closed.\n", m_Instances[i].name.String());
+            }
+        }
+    const auto& mods = ModSystem()->GetModList(); // Startup-only; no other users yet.
+    FOR_EACH_VEC(mods, m)
+    {
+        auto* mod = mods[m];
+        if (!mod->IsEnabled()) continue;
+        KeyValues* block = mod->settingsKV->FindKey("Plugins");
+        if (!block) continue;
+        struct Declaration { std::string name; uint8_t target; };
+        std::vector<Declaration> enabled;
+        for (KeyValues* key = block->GetFirstSubKey(); key; key = key->GetNextKey())
+        {
+            const bool structured = key->GetFirstSubKey() != nullptr;
+            if (structured ? !key->GetBool("Enabled", true) : !key->GetBool()) continue;
+            uint8_t target = TargetAll;
+            if (structured && !ParseTarget(key->GetString("When", "ANY"), target))
+            { mod->nativePluginsValid = false; continue; }
+            if (enabled.size() == FileLimit || strnlen_s(key->GetName(), 128) >= 128 || !BareDllName(key->GetName()))
+            { mod->nativePluginsValid = false; break; }
+            enabled.push_back({key->GetName(), target});
+        }
+        std::sort(enabled.begin(), enabled.end(), [](const auto& a, const auto& b) { return LowerName(a.name) < LowerName(b.name); });
+        char physicalRoot[MAX_OSPATH]{};
+        if (!enabled.empty() && !FileSystem()->RelativePathToFullPath(mod->basePath.String(), "GAME", physicalRoot, sizeof(physicalRoot)))
+            mod->nativePluginsValid = false;
+        uint64_t total = 0;
+        for (const auto& declaration : enabled)
+        {
+            const auto& name = declaration.name;
+            auto descriptor = std::make_shared<File>(name, declaration.target);
+            mod->nativePlugins.push_back(descriptor);
+            File* file = descriptor.get();
+            if (!file->Open(physicalRoot) || !FitsBudget(total, file->size))
+            { mod->nativePluginsValid = false; continue; }
+            total += file->size;
+            Owner owner{mod, file};
+            if (!globalIdentitiesValid) mod->nativePluginsValid = false;
+            for (const auto& global : globalIdentities)
+                if (global->Matches(file->canonical, file->volume, file->fileId))
+                {
+                    mod->nativePluginsValid = false;
+                    Warning(eDLL_T::ENGINE, "Native mod plugin '%s' duplicates an already mapped global DLL (including hardlink aliases).\n", name.c_str());
+                }
+            const auto inserted = names.emplace(LowerName(name), owner);
+            if (!inserted.second)
+            {
+                mod->nativePluginsValid = false;
+                if (inserted.first->second.mod) inserted.first->second.mod->nativePluginsValid = false;
+                Warning(eDLL_T::ENGINE, "Native mod plugin basename '%s' is duplicated (including global plugins); restart after removing the duplicate.\n", name.c_str());
+            }
+            for (const auto& other : declared)
+                if (SamePath(file->canonical, other.file->canonical) ||
+                    (file->volume == other.file->volume && file->fileId == other.file->fileId))
+                { mod->nativePluginsValid = false; other.mod->nativePluginsValid = false; }
+            declared.push_back(owner);
+        }
+        if (!mod->nativePluginsValid)
+            Warning(eDLL_T::ENGINE, "Invalid native plugin declaration or physical file in mod '%s'; required-mod compatibility will fail closed.\n", mod->id.String());
+    }
+    if (disabled) return; // Declarations/bytes still fingerprint the disabled state.
+    if (!m_ModStartup || m_HasModPlugins)
+    {
+        for (const auto& owner : declared) owner.mod->nativePluginsValid = false;
+        if (!declared.empty())
+            Warning(eDLL_T::ENGINE, "Native mod plugins can only be loaded on cold process startup; restart required.\n");
+        return;
+    }
+    for (const auto& owner : declared)
+    {
+        if (!owner.mod->nativePluginsValid) continue;
+        if (!owner.file->RunsOnHost(IsDedicated())) continue;
+        // The absolute wide path is verified/pinned. The display path never
+        // participates in DLL search, and DLL dependencies exclude CWD.
+        const CUtlString display = owner.mod->basePath + "bin/" + owner.file->name.c_str();
+        const int index = m_Instances.AddToTail(PluginInstance_t(owner.file->name.c_str(), display.String()));
+        auto& instance = m_Instances[index];
+        instance.modId = owner.mod->id;
+        for (const auto& descriptor : owner.mod->nativePlugins)
+            if (descriptor.get() == owner.file) instance.filePin = descriptor;
+        m_HasModPlugins = true; // A native load attempt is never hot-retried.
+        owner.file->loaded = LoadInstance(instance, owner.file->canonical.c_str());
+        if (!owner.file->loaded)
+        {
+            owner.mod->nativePluginsValid = false;
+            Warning(eDLL_T::ENGINE, "Failed loading native plugin '%s' for mod '%s'; full restart required.\n", instance.name.String(), owner.mod->id.String());
+        }
+        else
+        {
+            Msg(eDLL_T::ENGINE, "Loaded mod plugin '%s' for '%s'.\n", instance.name.String(), owner.mod->id.String());
+        }
+    }
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: shutdown the plugin system
 // Input  :
 //-----------------------------------------------------------------------------
 void CPluginSystem::Shutdown()
 {
-	FOR_EACH_VEC_BACK(m_Instances, i)
-	{
-		CPluginSystem::PluginInstance_t& inst = m_Instances[i];
+    lifecycle.BeginShutdown();
+    FOR_EACH_VEC_BACK(m_Instances, i)
+    {
+        auto& instance = m_Instances[i];
+        if (!instance.owner || instance.owner->state != R5RPluginLifecycle::State::Active) continue;
+        if (!UnloadInstance(instance))
+            Warning(eDLL_T::ENGINE, "Plugin '%s' refused unload; its code/file pins remain until process exit.\n", instance.name.String());
+    }
+    ClearCallbacks();
+    globalOwners.Clear();
+    m_Instances.Purge();
+    m_CreatedCallbacks.clear();
+    m_ModStartup = false;
+}
 
-		if (UnloadInstance(inst))
-		{
-			if (pluginsystem_debug.GetBool())
-				Msg(eDLL_T::ENGINE, "Unloaded plugin: '%s'\n", inst.name.String());
-		}
-		else
-			Error(eDLL_T::ENGINE, 0, "Failed unloading plugin: '%s'\n", inst.name.String());
-	}
+void CPluginSystem::RunDestroyCallbacks(CModAppSystemGroup* group, bool modOwned)
+{
+    for (const auto& callback : !GetDestroyCallbacks())
+        if (callback && (!callback.Owner()->mod.empty()) == modOwned) callback.Function()(group);
+}
 
-	m_Instances.Purge();
+void CPluginSystem::ShutdownModInstances()
+{
+    FOR_EACH_VEC_BACK(m_Instances, i)
+        if (m_Instances[i].owner && !m_Instances[i].owner->mod.empty()
+            && m_Instances[i].owner->state == R5RPluginLifecycle::State::Active)
+            UnloadInstance(m_Instances[i]);
 }
 
 //-----------------------------------------------------------------------------
@@ -102,34 +270,55 @@ void CPluginSystem::Shutdown()
 // Input  : pluginInst* -
 // Output : bool
 //-----------------------------------------------------------------------------
-bool CPluginSystem::LoadInstance(PluginInstance_t& pluginInst)
+bool CPluginSystem::LoadInstance(PluginInstance_t& instance, const wchar_t* verifiedPath)
 {
-	if (pluginInst.isLoaded)
-		return false;
-
-	HMODULE loadedPlugin = LoadLibraryA(pluginInst.path.String());
-
-	if (loadedPlugin == INVALID_HANDLE_VALUE || loadedPlugin == 0)
-		return false;
-
-	CModule pluginModule(pluginInst.name.String());
-
-	// Pass selfModule here on load function, we have to do
-	// this because local listen/dedi/client dll's are called
-	// different, refer to a comment on the pluginsdk.
-	PluginInstance_t::OnLoad onLoadFn = pluginModule.GetExportedSymbol(
-		"PluginInstance_OnLoad").RCast<PluginInstance_t::OnLoad>();
-
-	Assert(onLoadFn);
-
-	if (!onLoadFn || !onLoadFn(pluginInst.name.String(), g_SDKDll.GetModuleName().c_str()))
-	{
-		FreeLibrary(loadedPlugin);
-		return false;
-	}
-
-	pluginInst.moduleHandle = pluginModule;
-	return pluginInst.isLoaded = true;
+    if (instance.isLoaded || (instance.owner && instance.owner->state == R5RPluginLifecycle::State::Retained)) return false;
+    instance.owner = lifecycle.NewOwner(instance.name.String(), instance.modId.String());
+    instance.owner->filePin = instance.filePin;
+    bool mappedIdentityValid = false;
+    bool calledOnLoad = false;
+    const bool loaded = lifecycle.Load(instance.owner,
+        [&]() -> HMODULE {
+            return verifiedPath ? LoadLibraryExW(verifiedPath, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                : LoadLibraryA(instance.path.String());
+        },
+        [&](HMODULE module) {
+            instance.moduleHandle = CModule(reinterpret_cast<QWORD>(module));
+            instance.physical = R5RModPlugin::PhysicalIdentity::FromModule(module);
+            if (verifiedPath)
+                mappedIdentityValid = instance.filePin && instance.physical
+                    && instance.physical->Matches(instance.filePin->canonical, instance.filePin->volume, instance.filePin->fileId);
+            else
+            {
+                mappedIdentityValid = true; // Preserve existing global-load behavior.
+                instance.owner->filePin = instance.physical;
+                globalOwners.Publish(module, instance.owner);
+            }
+        },
+        [&](HMODULE) {
+            if (!mappedIdentityValid) return false;
+            const auto onLoad = instance.moduleHandle.GetExportedSymbol("PluginInstance_OnLoad").RCast<PluginInstance_t::OnLoad>();
+            if (!onLoad) return false;
+            calledOnLoad = true;
+            return onLoad(instance.name.String(), g_SDKDll.GetModuleName().c_str());
+        },
+        [&](HMODULE) {
+            // A returned module with an unexpected physical identity was never
+            // initialized by this transaction: do not invoke its OnUnload.
+            if (!calledOnLoad) return false;
+            const auto onUnload = instance.moduleHandle.GetExportedSymbol("PluginInstance_OnUnload").RCast<PluginInstance_t::OnUnload>();
+            return onUnload && onUnload();
+        },
+        [&](R5RPluginLifecycle::OwnerId owner) { RemoveOwnerCallbacks(owner); });
+    instance.isLoaded = loaded;
+    if (!loaded) globalOwners.Remove(instance.owner->id);
+    if (!loaded && instance.owner->state == R5RPluginLifecycle::State::Retired)
+    {
+        instance.owner.reset();
+        instance.moduleHandle = CModule{};
+        instance.physical.reset();
+    }
+    return loaded;
 }
 
 //-----------------------------------------------------------------------------
@@ -137,26 +326,20 @@ bool CPluginSystem::LoadInstance(PluginInstance_t& pluginInst)
 // Input  : pluginInst* -
 // Output : bool
 //-----------------------------------------------------------------------------
-bool CPluginSystem::UnloadInstance(PluginInstance_t& pluginInst)
+bool CPluginSystem::UnloadInstance(PluginInstance_t& instance)
 {
-	if (!pluginInst.isLoaded)
-		return false;
-
-	PluginInstance_t::OnUnload onUnloadFn = 
-		pluginInst.moduleHandle.GetExportedSymbol(
-		"PluginInstance_OnUnload").RCast<PluginInstance_t::OnUnload>();
-
-	Assert(onUnloadFn);
-	bool unloadOk = false;
-
-	if (onUnloadFn)
-		unloadOk = onUnloadFn();
-
-	const bool freeLibraryOk = FreeLibrary((HMODULE)pluginInst.moduleHandle.GetModuleBase());
-	Assert(freeLibraryOk);
-
-	pluginInst.isLoaded = false;
-	return unloadOk && freeLibraryOk;
+    if (!instance.owner || instance.owner->state != R5RPluginLifecycle::State::Active) return false;
+    const auto owner = instance.owner;
+    const bool unloaded = lifecycle.Unload(owner, [&]() {
+        const auto onUnload = instance.moduleHandle.GetExportedSymbol("PluginInstance_OnUnload").RCast<PluginInstance_t::OnUnload>();
+        return onUnload && onUnload();
+    }, [&](R5RPluginLifecycle::OwnerId id) { RemoveOwnerCallbacks(id); });
+    globalOwners.Remove(owner->id);
+    instance.isLoaded = false;
+    instance.owner.reset();
+    instance.moduleHandle = CModule{};
+    instance.physical.reset();
+    return unloaded;
 }
 
 //-----------------------------------------------------------------------------
@@ -164,9 +347,14 @@ bool CPluginSystem::UnloadInstance(PluginInstance_t& pluginInst)
 // Input  : pluginInst* -
 // Output : bool
 //-----------------------------------------------------------------------------
-bool CPluginSystem::ReloadInstance(PluginInstance_t& pluginInst)
+bool CPluginSystem::ReloadInstance(PluginInstance_t& instance)
 {
-	return UnloadInstance(pluginInst) ? LoadInstance(pluginInst) : false;
+    if (!instance.modId.IsEmpty())
+    {
+        Warning(eDLL_T::ENGINE, "Native mod plugin reload requires a full process restart.\n");
+        return false;
+    }
+    return UnloadInstance(instance) ? LoadInstance(instance) : false;
 }
 
 //-----------------------------------------------------------------------------
@@ -185,24 +373,14 @@ CUtlVector<CPluginSystem::PluginInstance_t>& CPluginSystem::GetInstances()
 //-----------------------------------------------------------------------------
 void CPluginSystem::InstallCallback(PluginOperation_s* const pio)
 {
-#define ADD_PLUGIN_CALLBACK(fn, callback, function) callback += reinterpret_cast<fn>(function); callback.GetCallbacks().Tail().SetModuleName(moduleName)
-
-	if (!pio->function)
-	{
-		Assert(0);
-		return;
-	}
-
-	// [rexx]: This fetches the path to the module that contains the requested callback function.
-	// The module name is fetched so that callbacks can be identified by the plugin that they came from.
-	// This must use the wide-char version of this func, as file paths may contain non-ASCII characters and we don't really want those to break.
-	wchar_t moduleName[MAX_OSPATH];
-
-	if (!GetMappedFileNameW((HANDLE)-1, pio->function, moduleName, MAX_OSPATH))
-	{
-		Assert(0);
-		return;
-	}
+#define ADD_PLUGIN_CALLBACK(fn, callback, function) callback.Add(CPluginCallback<fn>(reinterpret_cast<fn>(function), registration))
+    if (!pio->function) return;
+    const auto registration = lifecycle.Register(pio->function, CallbackOwner(pio->function));
+    if (!registration)
+    {
+        Warning(eDLL_T::ENGINE, "Rejected plugin callback without an active load/dispatch owner.\n");
+        return;
+    }
 
 	switch (pio->callbackId)
 	{
@@ -251,6 +429,21 @@ void CPluginSystem::InstallCallback(PluginOperation_s* const pio)
 		ADD_PLUGIN_CALLBACK(OnServerFrameFn, GetServerFrameCallbacks(), pio->function);
 		break;
 	}
+	case PluginOperation_s::PluginCallback_e::OnRegisterWeaponClass:
+		ADD_PLUGIN_CALLBACK(OnRegisterWeaponClassFn, GetRegisterWeaponClassCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnLevelShutdown:
+		ADD_PLUGIN_CALLBACK(OnLevelShutdownFn, GetLevelShutdownCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnClientFrameStage:
+		ADD_PLUGIN_CALLBACK(OnClientFrameStageFn, GetClientFrameStageCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnParticleSystemInit:
+		ADD_PLUGIN_CALLBACK(OnParticleSystemInitFn, GetParticleSystemInitCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnRuiDraw:
+		ADD_PLUGIN_CALLBACK(OnRuiDrawFn, GetRuiDrawCallbacks(), pio->function);
+		break;
 	default:
 		Assert(0); // Unimplemented.
 		break;
@@ -265,10 +458,13 @@ void CPluginSystem::InstallCallback(PluginOperation_s* const pio)
 //-----------------------------------------------------------------------------
 void CPluginSystem::RemoveCallback(PluginOperation_s* const pio)
 {
-#define REMOVE_PLUGIN_CALLBACK(fn, callback, function) callback -= reinterpret_cast<fn>(function)
+#define REMOVE_PLUGIN_CALLBACK(fn, callback, function) callback.Remove(reinterpret_cast<fn>(function), owner->id)
 
 	if (!pio->function)
 		return;
+
+    const auto owner = CallbackOwner(pio->function);
+    if (!owner) return;
 
 	switch (pio->callbackId)
 	{
@@ -317,12 +513,78 @@ void CPluginSystem::RemoveCallback(PluginOperation_s* const pio)
 		REMOVE_PLUGIN_CALLBACK(OnServerFrameFn, GetServerFrameCallbacks(), pio->function);
 		break;
 	}
+	case PluginOperation_s::PluginCallback_e::OnRegisterWeaponClass:
+		REMOVE_PLUGIN_CALLBACK(OnRegisterWeaponClassFn, GetRegisterWeaponClassCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnLevelShutdown:
+		REMOVE_PLUGIN_CALLBACK(OnLevelShutdownFn, GetLevelShutdownCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnClientFrameStage:
+		REMOVE_PLUGIN_CALLBACK(OnClientFrameStageFn, GetClientFrameStageCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnParticleSystemInit:
+		REMOVE_PLUGIN_CALLBACK(OnParticleSystemInitFn, GetParticleSystemInitCallbacks(), pio->function);
+		break;
+	case PluginOperation_s::PluginCallback_e::OnRuiDraw:
+		REMOVE_PLUGIN_CALLBACK(OnRuiDrawFn, GetRuiDrawCallbacks(), pio->function);
+		break;
 	default:
 		Assert(0); // Unimplemented.
 		break;
 	}
 
 #undef REMOVE_PLUGIN_CALLBACK
+}
+
+R5RPluginLifecycle::OwnerPtr CPluginSystem::CallbackOwner(const void* function)
+{
+    return lifecycle.ResolveCallbackOwner(function, globalOwners);
+}
+
+void CPluginSystem::RemoveOwnerCallbacks(R5RPluginLifecycle::OwnerId owner)
+{
+    GetCreateCallbacks().RemoveOwner(owner); GetDestroyCallbacks().RemoveOwner(owner);
+    GetConnectClientCallbacks().RemoveOwner(owner); GetChatMessageCallbacks().RemoveOwner(owner);
+    GetRegisterSharedScriptFuncsCallbacks().RemoveOwner(owner); GetRegisterServerScriptFuncsCallbacks().RemoveOwner(owner);
+    GetRegisterClientScriptFuncsCallbacks().RemoveOwner(owner); GetRegisterUIScriptFuncsCallbacks().RemoveOwner(owner);
+    GetServerFrameCallbacks().RemoveOwner(owner);
+    GetRegisterWeaponClassCallbacks().RemoveOwner(owner);
+    GetLevelShutdownCallbacks().RemoveOwner(owner);
+    GetClientFrameStageCallbacks().RemoveOwner(owner);
+    GetParticleSystemInitCallbacks().RemoveOwner(owner);
+    GetRuiDrawCallbacks().RemoveOwner(owner);
+}
+
+void CPluginSystem::WeaponClassReady(ScriptClassDescriptor_t* descriptor, bool server)
+{
+    if (!descriptor || m_WeaponClasses[server]) return;
+    m_WeaponClasses[server] = descriptor;
+    if (m_PluginsCreated)
+        CALL_PLUGIN_CALLBACKS(GetRegisterWeaponClassCallbacks(), descriptor, server);
+}
+
+void CPluginSystem::FinishStartup()
+{
+    // Replay an early descriptor only after the callbacks have active owners.
+    if (m_PluginsCreated) return;
+    m_PluginsCreated = true;
+    for (int i = 0; i != 2; ++i)
+        if (m_WeaponClasses[i])
+            CALL_PLUGIN_CALLBACKS(GetRegisterWeaponClassCallbacks(), m_WeaponClasses[i], i != 0);
+}
+
+void CPluginSystem::ClearCallbacks()
+{
+    GetCreateCallbacks().Clear(); GetDestroyCallbacks().Clear();
+    GetConnectClientCallbacks().Clear(); GetChatMessageCallbacks().Clear();
+    GetRegisterSharedScriptFuncsCallbacks().Clear(); GetRegisterServerScriptFuncsCallbacks().Clear();
+    GetRegisterClientScriptFuncsCallbacks().Clear(); GetRegisterUIScriptFuncsCallbacks().Clear();
+    GetServerFrameCallbacks().Clear();
+    GetRegisterWeaponClassCallbacks().Clear();
+    GetLevelShutdownCallbacks().Clear();
+    GetClientFrameStageCallbacks().Clear();
+    GetParticleSystemInitCallbacks().Clear();
+    GetRuiDrawCallbacks().Clear();
 }
 
 //-----------------------------------------------------------------------------
@@ -353,29 +615,6 @@ void* CPluginSystem::RunOperation(PluginOperation_s* const pio)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: returns the caller module by return address
-// Input  : *pluginSystem - 
-//          returnAddress - 
-// Output : const char*
-//-----------------------------------------------------------------------------
-static const char* PluginSystem_GetCallerModuleName(CPluginSystem* const pluginSystem, const QWORD returnAddress)
-{
-	FOR_EACH_VEC(pluginSystem->GetInstances(), i)
-	{
-		const CPluginSystem::PluginInstance_t& inst = pluginSystem->GetInstances()[i];
-
-		const QWORD base = inst.moduleHandle.GetModuleBase();
-		const DWORD size = inst.moduleHandle.GetModuleSize();
-
-		if (returnAddress >= base && returnAddress < (base + size))
-			return inst.name.String();
-	}
-
-	Assert(0);
-	return "!!! UNKNOWN PLUGIN !!!";
-}
-
-//-----------------------------------------------------------------------------
 // NOTE: these should only be used from within plugins!
 //-----------------------------------------------------------------------------
 void CPluginSystem::CoreMsgV(LogType_t logType, LogLevel_t logLevel, eDLL_T context,
@@ -383,7 +622,8 @@ void CPluginSystem::CoreMsgV(LogType_t logType, LogLevel_t logLevel, eDLL_T cont
 {
 	// Prepend the plugin name.
 	const QWORD returnAddress = (QWORD)_ReturnAddress();
-	const char* const pluginName = PluginSystem_GetCallerModuleName(this, returnAddress);
+    const auto owner = lifecycle.ResolveCallbackOwner(reinterpret_cast<const void*>(returnAddress), globalOwners);
+    const char* const pluginName = owner ? owner->name.c_str() : "UNKNOWN PLUGIN";
 
 	const string formatted = FormatV(pszFormat, args);
 	CoreMsg(logType, logLevel, context, exitCode, pszLogger, "[%s] %s", pluginName, formatted.c_str());

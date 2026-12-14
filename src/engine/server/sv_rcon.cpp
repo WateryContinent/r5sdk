@@ -377,7 +377,8 @@ bool CRConServer::SendEncoded(const char* pResponseMsg, const size_t nResponseMs
 		if (!Serialize(data, vecMsg, pResponseMsg, nResponseMsgLen, pResponseVal, nResponseValLen,
 			responseType, nMessageId, nMessageType))
 		{
-			Error(eDLL_T::SERVER, NO_ERROR, "Failed to serialize RCON message for socket #i\n", i);
+			Error(eDLL_T::SERVER, NO_ERROR, "Failed to serialize RCON message for socket #%i\n", i);
+			bSuccess = false;
 			continue;
 		}
 
@@ -385,12 +386,9 @@ bool CRConServer::SendEncoded(const char* pResponseMsg, const size_t nResponseMs
 
 		if (ret == SOCKET_ERROR)
 		{
-			Error(eDLL_T::SERVER, NO_ERROR, "Failed to send RCON message to socket #i: (%s)\n", i, "SOCKET_ERROR");
+			Error(eDLL_T::SERVER, NO_ERROR, "Failed to send RCON message to socket #%i: (%s)\n", i, "SOCKET_ERROR");
 
-			if (!bSuccess)
-			{
-				bSuccess = false;
-			}
+			bSuccess = false;
 		}
 	}
 
@@ -678,6 +676,9 @@ void CRConServer::Disconnect(const int nIndex, const char* szReason) // NETMGR
 	ConnectedNetConsoleData_s& data = m_Socket.GetAcceptedSocketData(nIndex);
 	if (data.authorized)
 	{
+		// Exclude the closed peer before logging; the diagnostic may be sent to
+		// other authenticated RCON clients through the logger.
+		data.authorized = false;
 		// Inform server owner when authenticated connection has been closed.
 		const netadr_t& netAdr = m_Socket.GetAcceptedSocketAddress(nIndex);
 		if (!szReason)

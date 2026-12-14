@@ -291,8 +291,10 @@ bool CClient::Connect(const char* szName, CNetChan* pNetChan, bool bFakePlayer,
 #undef REJECT_CONNECTION
 	if (!bFakePlayer)
 	{
-		KeyValues* manifest = m_ConVars ? m_ConVars->FindKey("cl_mod_manifest") : nullptr;
-		if (!ModSystem()->CheckClientCompatibility(manifest ? manifest->GetString() : "", szMessage, nMessageSize))
+		// Client userinfo carries a fingerprint of enabled required mod IDs,
+		// versions, and script contents for the server sign-on check.
+		KeyValues* fingerprint = m_ConVars ? m_ConVars->FindKey(MOD_MANIFEST_FINGERPRINT_CVAR_NAME) : nullptr;
+		if (!ModSystem()->CheckClientCompatibility(fingerprint ? fingerprint->GetString() : "", szMessage, nMessageSize))
 			return false;
 	}
 #endif // !CLIENT_DLL

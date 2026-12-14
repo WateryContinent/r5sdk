@@ -17,6 +17,21 @@
 #endif // !_TOOLS
 static const boost::regex s_AnsiRowRegex(R"(\x1b\[[\d;]+m)");
 static std::mutex s_LogMutex;
+#if !defined(CLIENT_DLL) && !defined(_TOOLS)
+// RCON can report send/serialization failures through this same logger. Keep
+// transport outside the local sink lock and forward nested diagnostics locally.
+static std::mutex s_RconLogMutex;
+static thread_local bool s_ForwardingRconLog = false;
+
+class RconLogForwardScope
+{
+public:
+    RconLogForwardScope() { s_ForwardingRconLog = true; }
+    ~RconLogForwardScope() { s_ForwardingRconLog = false; }
+    RconLogForwardScope(const RconLogForwardScope&) = delete;
+    RconLogForwardScope& operator=(const RconLogForwardScope&) = delete;
+};
+#endif
 
 #if !defined (DEDICATED) && !defined (_TOOLS)
 ImVec4 CheckForWarnings(LogType_t type, eDLL_T context, const ImVec4& defaultCol)
@@ -297,7 +312,7 @@ void EngineLoggerSink(LogType_t logType, LogLevel_t logLevel, eDLL_T context,
 	//-------------------------------------------------------------------------
 	// Emit to all interfaces
 	//-------------------------------------------------------------------------
-	std::lock_guard<std::mutex> lock(s_LogMutex);
+	std::unique_lock<std::mutex> lock(s_LogMutex);
 	if (bToConsole)
 	{
 		g_TermLogger->debug(message);
@@ -338,13 +353,6 @@ void EngineLoggerSink(LogType_t logType, LogLevel_t logLevel, eDLL_T context,
 
 	if (bToConsole)
 	{
-#ifndef CLIENT_DLL
-		if (!LoggedFromClient(context) && RCONServer()->ShouldSend(netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG))
-		{
-			RCONServer()->SendEncoded(formatted.c_str(), formatted.length(), pszUpTime, contextTextStartIndex, netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG,
-				int(context), int(logType));
-		}
-#endif // !CLIENT_DLL
 #ifndef DEDICATED
 		g_Console.AddLog(message.c_str(), ImGui::ColorConvertFloat4ToU32(overlayColor));
 
@@ -362,6 +370,21 @@ void EngineLoggerSink(LogType_t logType, LogLevel_t logLevel, eDLL_T context,
 	if (g_SuppementalToolsLogger)
 	{
 		g_SuppementalToolsLogger->debug(message);
+	}
+#endif
+	// Release the local sink lock before transport can log a diagnostic.
+	lock.unlock();
+
+#if !defined(CLIENT_DLL) && !defined(_TOOLS)
+	if (bToConsole && !s_ForwardingRconLog && !LoggedFromClient(context) &&
+		RCONServer()->ShouldSend(netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG))
+	{
+		// Retain serialization between logging threads without holding the local
+		// sink lock. A nested transport error still reaches every local sink.
+		std::lock_guard<std::mutex> rconLock(s_RconLogMutex);
+		RconLogForwardScope forwardScope;
+		RCONServer()->SendEncoded(formatted.c_str(), formatted.length(), pszUpTime, contextTextStartIndex, netcon::response_e::SERVERDATA_RESPONSE_CONSOLE_LOG,
+			int(context), int(logType));
 	}
 #endif
 
